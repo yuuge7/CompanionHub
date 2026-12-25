@@ -20,7 +20,7 @@ Future<void> main() async {
 @pragma("vm:entry-point")
 Future<void> overlayMain() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Store.init();
+  await Store.initOverlay();
   runApp(const OverlayApp());
 }
 

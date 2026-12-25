@@ -159,10 +159,11 @@ class _EnergyCard extends ConsumerWidget {
                   Text('${snap.current}',
                       style: theme.textTheme.displaySmall
                           ?.copyWith(fontWeight: FontWeight.w700)),
-                  Text(' / ${snap.cap} ${cfg.energyName}',
-                      style: theme.textTheme.bodyMedium
-                          ?.copyWith(color: theme.colorScheme.outline)),
-                  const Spacer(),
+                  Expanded(
+                    child: Text(' / ${snap.cap} ${cfg.energyName}',
+                        style: theme.textTheme.bodyMedium
+                            ?.copyWith(color: theme.colorScheme.outline)),
+                  ),
                   if (cfg.hasReserve && snap.reserve > 0)
                     Chip(
                       visualDensity: VisualDensity.compact,
@@ -254,6 +255,9 @@ class _EnergyEditorState extends ConsumerState<_EnergyEditor> {
   late final TextEditingController _main;
   late final TextEditingController _reserve;
   late int _cap;
+  bool _mainMissing = false;
+  bool _reserveMissing = false;
+  bool _saving = false;
 
   @override
   void initState() {
@@ -276,22 +280,35 @@ class _EnergyEditorState extends ConsumerState<_EnergyEditor> {
       int.tryParse(c.text.replaceAll(RegExp(r'[^0-9]'), ''));
 
   Future<void> _save() async {
+    // A second save (double tap, keyboard "done" + button) would pop the
+    // screen below the sheet as well.
+    if (_saving) return;
     final cfg = widget.account.game.config;
     final main = _parse(_main);
     final reserve = cfg.hasReserve ? _parse(_reserve) : null;
     if (main == null || (cfg.hasReserve && reserve == null)) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Enter a number first.')),
-      );
+      setState(() {
+        _mainMissing = main == null;
+        _reserveMissing = cfg.hasReserve && reserve == null;
+      });
       return;
     }
-    await ref.read(energyProvider.notifier).setEnergy(
-          widget.account,
-          energy: main,
-          reserve: reserve,
-          cap: cfg.hasCapUpgrades ? _cap : null,
-        );
-    if (mounted) Navigator.of(context).pop();
+    _saving = true;
+    final route = ModalRoute.of(context);
+    try {
+      // Fields left as they were keep regenerating as before, even if a point
+      // was gained while the sheet was open.
+      await ref.read(energyProvider.notifier).setEnergy(
+            widget.account,
+            energy: main == widget.snapshot.current ? null : main,
+            reserve: reserve == widget.snapshot.reserve ? null : reserve,
+            cap: cfg.hasCapUpgrades ? _cap : null,
+          );
+    } finally {
+      _saving = false;
+    }
+    // Not when the sheet was swiped away while saving.
+    if (mounted && (route?.isCurrent ?? false)) Navigator.of(context).pop();
   }
 
   @override
@@ -332,6 +349,7 @@ class _EnergyEditorState extends ConsumerState<_EnergyEditor> {
             decoration: InputDecoration(
               labelText: cfg.energyName,
               suffixText: '/ $_cap',
+              errorText: _mainMissing ? 'Enter a number' : null,
             ),
           ),
           const SizedBox(height: 12),
@@ -368,6 +386,7 @@ class _EnergyEditorState extends ConsumerState<_EnergyEditor> {
               decoration: InputDecoration(
                 labelText: cfg.reserveName,
                 suffixText: '/ ${cfg.reserveCap}',
+                errorText: _reserveMissing ? 'Enter a number' : null,
               ),
             ),
           ],

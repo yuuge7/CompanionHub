@@ -8,12 +8,14 @@ import '../core/reset_time.dart';
 import '../core/theme.dart';
 import '../data/models.dart';
 import '../data/store.dart';
+import '../services/engine_link.dart';
 import '../services/overlay_service.dart';
 
 /// Root widget of the SECOND FlutterEngine that lives inside the Android
 /// overlay window (see overlayMain in main.dart). It reads/writes the same
-/// Hive boxes as the app and pings the main engine via shareData so the app
-/// refreshes instantly.
+/// Hive boxes as the app; both engines tell each other about their changes
+/// through [EngineLink]. The engine outlives the window: hiding and showing the
+/// bubble again keeps this widget tree.
 class OverlayApp extends StatelessWidget {
   const OverlayApp({super.key});
 
@@ -36,59 +38,65 @@ class _OverlayBubble extends StatefulWidget {
 }
 
 class _OverlayBubbleState extends State<_OverlayBubble> {
-  bool _expanded = false;
   Account _account = const Account(GameId.nte, Account.mainId);
   Timer? _ticker;
+  StreamSubscription? _appSub;
 
-  /// True while Hive boxes are closed and reopened; builds must not read the
-  /// store in that window.
-  bool _reloading = false;
+  /// Where the bubble was when the panel opened, and where the panel was put
+  /// to fit on the screen. Collapsing returns the bubble there unless the
+  /// panel was dragged meanwhile.
+  OverlayPosition? _bubbleAt;
+  OverlayPosition? _panelAt;
 
   @override
   void initState() {
     super.initState();
     // Reset countdown + auto-uncheck at server reset need periodic rebuilds.
-    _ticker = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (!_reloading) setState(() {});
+    _ticker =
+        Timer.periodic(const Duration(seconds: 30), (_) => setState(() {}));
+    _appSub = EngineLink.overlay.listen().listen((message) async {
+      if (message == EngineLink.tasksChanged) await Store.reloadTasks();
+      if (message == EngineLink.settingsChanged) await Store.reloadSettings();
+      if (mounted) setState(() {});
     });
   }
 
   @override
   void dispose() {
     _ticker?.cancel();
+    _appSub?.cancel();
     super.dispose();
   }
 
-  Future<void> _setExpanded(bool expanded) async {
-    // Pick up hidden-game / account changes and task ticks the main app may
-    // have written meanwhile (each engine holds its own Hive box cache).
-    if (expanded) {
-      _reloading = true;
-      try {
-        await Store.reloadSettings();
-        await Store.reloadTasks();
-      } finally {
-        _reloading = false;
-      }
+  // NOTE: unlike showOverlay (raw pixels), the plugin's resizeOverlay,
+  // moveOverlay and getOverlayPosition work in logical dp. Multiplying by
+  // devicePixelRatio double-scales: a 300dp panel becomes wider than the
+  // screen and the collapsed bubble ~3x too big.
+
+  Future<void> _expand() async {
+    final display = View.of(context).display;
+    final screen = display.size / display.devicePixelRatio;
+    final size = OverlayService.panelSize(screen);
+    final from = await FlutterOverlayWindow.getOverlayPosition();
+    final to = OverlayService.panelPosition(from, size, screen);
+    await FlutterOverlayWindow.moveOverlay(to);
+    await FlutterOverlayWindow.resizeOverlay(
+        size.width.round(), size.height.round(), true);
+    _bubbleAt = from;
+    _panelAt = await FlutterOverlayWindow.getOverlayPosition();
+  }
+
+  Future<void> _collapse() async {
+    final now = await FlutterOverlayWindow.getOverlayPosition();
+    await FlutterOverlayWindow.resizeOverlay(OverlayService.collapsedDp.round(),
+        OverlayService.collapsedDp.round(), true);
+    final back = _bubbleAt;
+    if (back != null && now.x == _panelAt?.x && now.y == _panelAt?.y) {
+      // The plugin truncates to whole dp, which would creep a little further
+      // with every collapse.
+      await FlutterOverlayWindow.moveOverlay(
+          OverlayPosition(back.x.roundToDouble(), back.y.roundToDouble()));
     }
-    // NOTE: unlike showOverlay (raw pixels), the plugin's resizeOverlay
-    // applies its own dp->px conversion, so pass logical dp values here.
-    // Multiplying by devicePixelRatio double-scales: a 300dp panel becomes
-    // wider than the screen and the collapsed bubble ~3x too big.
-    if (expanded) {
-      await FlutterOverlayWindow.resizeOverlay(
-        OverlayService.expandedWidthDp.round(),
-        OverlayService.expandedHeightDp.round(),
-        true,
-      );
-    } else {
-      await FlutterOverlayWindow.resizeOverlay(
-        OverlayService.collapsedDp.round(),
-        OverlayService.collapsedDp.round(),
-        true,
-      );
-    }
-    if (mounted) setState(() => _expanded = expanded);
   }
 
   bool _isChecked(Account a, int index, DateTime now) {
@@ -100,10 +108,11 @@ class _OverlayBubbleState extends State<_OverlayBubble> {
   }
 
   Future<void> _toggle(Account a, int index, bool checked) async {
-    await Store.setTaskChecked(a, index, checked);
-    // Tell the main engine (if alive) to reload its task state.
-    await FlutterOverlayWindow.shareData('tasks_changed');
+    await Store.setTaskCheckedAt(
+        a, index, checked ? DateTime.now().millisecondsSinceEpoch : null);
     if (mounted) setState(() {});
+    // Tell the main engine (if alive) to reload its task state.
+    EngineLink.app.send(EngineLink.tasksChanged);
   }
 
   @override
@@ -117,9 +126,14 @@ class _OverlayBubbleState extends State<_OverlayBubble> {
     }
     return Material(
       color: Colors.transparent,
-      child: _expanded
-          ? _buildChecklist(context, settings, accounts)
-          : _buildBubble(context),
+      // The window size decides what fits: it changes a moment after a resize
+      // was asked for, and re-showing the bubble always starts it small again.
+      child: LayoutBuilder(
+        builder: (context, window) =>
+            window.maxWidth > OverlayService.collapsedDp * 2
+                ? _buildChecklist(context, settings, accounts)
+                : _buildBubble(context),
+      ),
     );
   }
 
@@ -134,7 +148,7 @@ class _OverlayBubbleState extends State<_OverlayBubble> {
     ].length;
 
     return GestureDetector(
-      onTap: () => _setExpanded(true),
+      onTap: _expand,
       child: Container(
         alignment: Alignment.center,
         decoration: BoxDecoration(
@@ -209,7 +223,7 @@ class _OverlayBubbleState extends State<_OverlayBubble> {
               IconButton(
                 visualDensity: VisualDensity.compact,
                 icon: const Icon(Icons.close_fullscreen, size: 18),
-                onPressed: () => _setExpanded(false),
+                onPressed: _collapse,
               ),
             ],
           ),

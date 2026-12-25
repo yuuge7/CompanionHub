@@ -55,7 +55,11 @@ class NotificationService {
     }
   }
 
-  Future<bool> requestPermissions() async {
+  /// Asks for the notification permission and returns whether it is granted.
+  /// With [exactAlarms], also opens the system's "Alarms & reminders" screen
+  /// if exact alarms aren't allowed yet; alerts still work without them, just
+  /// less punctually.
+  Future<bool> requestPermissions({bool exactAlarms = true}) async {
     if (!_initialized) return false;
     try {
       final android = _plugin.resolvePlatformSpecificImplementation<
@@ -63,9 +67,8 @@ class NotificationService {
       if (android == null) return false;
       final notifGranted =
           await android.requestNotificationsPermission() ?? false;
-      final exactAllowed =
-          await android.canScheduleExactNotifications() ?? false;
-      if (!exactAllowed) {
+      if (exactAlarms &&
+          !(await android.canScheduleExactNotifications() ?? false)) {
         await android.requestExactAlarmsPermission();
       }
       return notifGranted;

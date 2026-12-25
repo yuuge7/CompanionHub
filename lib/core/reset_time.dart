@@ -53,15 +53,21 @@ DateTime lastWeeklyReset(int weekday, ServerReset r, DateTime now) {
 DateTime nextWeeklyReset(int weekday, ServerReset r, DateTime now) =>
     lastWeeklyReset(weekday, r, now).add(const Duration(days: 7));
 
-/// Next occurrence of [weekday] at local [hour] strictly after [now]
-/// (e.g. the upcoming Sunday-evening burn warning slot).
-DateTime nextWeekdayTime(int weekday, int hour, DateTime now) {
-  var candidate = DateTime(now.year, now.month, now.day, hour);
-  while (candidate.weekday != weekday || !candidate.isAfter(now)) {
-    candidate = DateTime(candidate.year, candidate.month, candidate.day + 1, hour);
-  }
-  return candidate;
+/// Last time the device-local clock shows [hour]:00 strictly before [t], e.g.
+/// the evening before a reset.
+DateTime lastHourBefore(int hour, DateTime t) {
+  final sameDay = DateTime(t.year, t.month, t.day, hour);
+  return sameDay.isBefore(t)
+      ? sameDay
+      : DateTime(t.year, t.month, t.day - 1, hour);
 }
+
+/// Calendar days from [from] to [to] (0 = same day). Counted on dates, not
+/// elapsed hours, so neither the time of day nor a DST switch shifts it.
+int calendarDaysBetween(DateTime from, DateTime to) =>
+    DateTime.utc(to.year, to.month, to.day)
+        .difference(DateTime.utc(from.year, from.month, from.day))
+        .inDays;
 
 String formatDuration(Duration d) {
   if (d.isNegative) return 'now';

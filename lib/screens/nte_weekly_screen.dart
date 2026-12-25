@@ -6,6 +6,7 @@ import '../core/games.dart';
 import '../core/reset_time.dart';
 import '../data/models.dart';
 import '../providers/providers.dart';
+import '../services/alert_scheduler.dart';
 
 /// NTE Weekly Reset Dashboard: City Tycoon stamina, Anomaly Pilgrimage
 /// limits, Realm of Greed, Monday reset countdown and burn-warning status —
@@ -149,9 +150,9 @@ class NteWeeklyScreen extends ConsumerWidget {
                 !settings.notificationsEnabled || !settings.burnWarningEnabled
                     ? 'Burn warning disabled in Settings.'
                     : weekly.allDone
-                        ? 'No burn warning scheduled.'
-                        : 'Burn warning fires Sunday '
-                            '${kNteBurnWarningHour.toString().padLeft(2, '0')}:00 '
+                        ? 'No burn warning this week.'
+                        : 'Burn warning fires '
+                            '${DateFormat('EEEE HH:mm').format(AlertScheduler.burnWarningTime(nextReset))} '
                             'if anything is still unfinished.',
               ),
             ),

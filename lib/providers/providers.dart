@@ -7,6 +7,7 @@ import '../core/reset_time.dart';
 import '../data/models.dart';
 import '../data/store.dart';
 import '../services/alert_scheduler.dart';
+import '../services/engine_link.dart';
 import '../services/widget_service.dart';
 
 /// 1-second ticker driving live countdowns and energy projections.
@@ -35,9 +36,10 @@ class SettingsNotifier extends Notifier<AppSettings> {
   AppSettings build() => Store.settings();
 
   Future<void> update(AppSettings s) async {
-    final rosterChanged = s.rosterKey != state.rosterKey;
+    final before = state;
+    final rosterChanged = s.rosterKey != before.rosterKey;
     state = s;
-    await Store.saveSettings(s);
+    await _save();
     if (rosterChanged) {
       // Per-account notifiers *read* the roster instead of watching it:
       // update() reads them to re-plan alerts, and Riverpod rejects reading a
@@ -48,17 +50,23 @@ class SettingsNotifier extends Notifier<AppSettings> {
         ..invalidate(pityPlansProvider)
         ..invalidate(tasksProvider)
         ..invalidate(nteWeeklyProvider);
+      await ref.read(energyProvider.notifier).persistNewAnchors();
     }
     // Settings affect every scheduled alert -> re-plan them all. This covers
     // every stored account, so accounts that just became inactive (hidden
     // game, multi-account mode off) get their alerts cancelled too.
-    for (final st in ref.read(energyProvider).values) {
-      await AlertScheduler.rescheduleEnergy(st, s);
-    }
-    await AlertScheduler.rescheduleBurnWarning(ref.read(nteWeeklyProvider), s);
+    await ref.read(energyProvider.notifier).rescheduleAlerts(
+        fresh: (st) => !AlertScheduler.canAlert(st, before));
+    await AlertScheduler.rescheduleBurnWarning(
+        ref.read(nteWeeklyProvider), state);
     // Hidden games / widget accounts change what the home widget shows.
     await WidgetService.push(
-        ref.read(pityPlansProvider), ref.read(energyProvider), s);
+        ref.read(pityPlansProvider), ref.read(energyProvider), state);
+  }
+
+  Future<void> _save() async {
+    await Store.saveSettings(state);
+    EngineLink.overlay.send(EngineLink.settingsChanged);
   }
 
   Future<void> addAccount(GameId g, String name) =>
@@ -85,7 +93,7 @@ class SettingsNotifier extends Notifier<AppSettings> {
   /// order changes, so no alert or widget needs re-planning.
   Future<void> moveAccount(int from, int to) async {
     state = state.withVisibleAccountMoved(from, to);
-    await Store.saveSettings(state);
+    await _save();
   }
 }
 
@@ -114,7 +122,8 @@ class EnergyNotifier extends Notifier<Map<String, EnergyState>> {
 
   /// Re-anchors [a] at the current time. Values left out keep their
   /// projected current value, so e.g. editing the main pool doesn't lose the
-  /// reserve that accrued since the last update.
+  /// reserve that accrued since the last update, and saving without touching
+  /// the pool that is regenerating doesn't restart its current point.
   Future<void> setEnergy(
     Account a, {
     int? energy,
@@ -125,17 +134,31 @@ class EnergyNotifier extends Notifier<Map<String, EnergyState>> {
     final prev = of(a);
     final snap = prev.projectAt(now);
     final cfg = a.game.config;
+
+    // Anchors hold whole points only: move the anchor back by the time that
+    // already went into the next one.
+    var carriedMinutes = 0.0;
+    if (energy == null) {
+      if (!snap.atCap) {
+        carriedMinutes = (snap.exact - snap.current) * cfg.normalRateMinutes;
+      } else if (reserve == null && cfg.hasReserve && !snap.reserveFull) {
+        carriedMinutes =
+            (snap.exactReserve - snap.reserve) * cfg.reserveRateMinutes!;
+      }
+    }
     final st = prev.copyWith(
       energy: (energy ?? snap.current).clamp(0, kEnergyInputLimit),
       reserve: cfg.hasReserve
           ? (reserve ?? snap.reserve).clamp(0, cfg.reserveCap!)
           : 0,
       cap: cap,
-      updatedAtMs: now.millisecondsSinceEpoch,
+      updatedAtMs:
+          now.millisecondsSinceEpoch - (carriedMinutes * 60000).floor(),
     );
     state = {...state, a.key: st};
     await Store.saveEnergy(st);
-    await AlertScheduler.rescheduleEnergy(st, ref.read(settingsProvider));
+    await AlertScheduler.rescheduleEnergy(st, ref.read(settingsProvider),
+        fresh: true);
     await WidgetService.push(
         ref.read(pityPlansProvider), state, ref.read(settingsProvider));
   }
@@ -151,7 +174,29 @@ class EnergyNotifier extends Notifier<Map<String, EnergyState>> {
     final st = of(a).copyWith(notifyCap: on);
     state = {...state, a.key: st};
     await Store.saveEnergy(st);
-    await AlertScheduler.rescheduleEnergy(st, ref.read(settingsProvider));
+    await AlertScheduler.rescheduleEnergy(st, ref.read(settingsProvider),
+        fresh: true);
+  }
+
+  /// Saves the starting anchor (0 as of now) of accounts that have none yet.
+  /// Without it they would start over from 0 on every launch.
+  Future<void> persistNewAnchors() async {
+    for (final key in state.keys.toList()) {
+      final st = state[key];
+      if (st != null && !Store.hasEnergy(key)) await Store.saveEnergy(st);
+    }
+  }
+
+  /// Re-plans every account's alert. State is read anew for each one, so an
+  /// edit made meanwhile isn't overwritten by an outdated plan. For [fresh]
+  /// see [AlertScheduler.rescheduleEnergy].
+  Future<void> rescheduleAlerts({bool Function(EnergyState st)? fresh}) async {
+    for (final key in state.keys.toList()) {
+      final st = state[key];
+      if (st == null) continue;
+      await AlertScheduler.rescheduleEnergy(st, ref.read(settingsProvider),
+          fresh: fresh?.call(st) ?? false);
+    }
   }
 }
 
@@ -213,15 +258,12 @@ class TasksNotifier extends Notifier<Map<String, int>> {
   }
 
   Future<void> toggle(Account a, int index, bool checked) async {
-    await Store.setTaskChecked(a, index, checked);
-    final key = Store.taskKey(a, index);
-    final next = {...state};
-    if (checked) {
-      next[key] = DateTime.now().millisecondsSinceEpoch;
-    } else {
-      next.remove(key);
-    }
+    final checkedAt = checked ? DateTime.now().millisecondsSinceEpoch : null;
+    final next = {...state}..remove(Store.taskKey(a, index));
+    if (checkedAt != null) next[Store.taskKey(a, index)] = checkedAt;
     state = next;
+    await Store.setTaskCheckedAt(a, index, checkedAt);
+    EngineLink.overlay.send(EngineLink.tasksChanged);
   }
 
   /// Reload from disk after the overlay bubble wrote changes.
@@ -233,7 +275,9 @@ class TasksNotifier extends Notifier<Map<String, int>> {
 
 // ===================== NTE weekly dashboard =====================
 
-/// NTE weekly state keyed by [Account.key] (NTE accounts only).
+/// NTE weekly state keyed by [Account.key] (NTE accounts only), as last saved.
+/// Read it through [NteWeeklyNotifier.of], which starts a new week on time even
+/// while the app stays open across the reset.
 final nteWeeklyProvider =
     NotifierProvider<NteWeeklyNotifier, Map<String, NteWeeklyState>>(
         NteWeeklyNotifier.new);
@@ -246,47 +290,14 @@ class NteWeeklyNotifier extends Notifier<Map<String, NteWeeklyState>> {
       ).millisecondsSinceEpoch;
 
   @override
-  Map<String, NteWeeklyState> build() {
-    final weekStart = _currentWeekStart();
+  Map<String, NteWeeklyState> build() => {
+        for (final a in ref.read(settingsProvider).accountsOf(GameId.nte))
+          a.key: Store.nteWeekly(a),
+      };
 
-    final out = <String, NteWeeklyState>{};
-    final rolled = <Account, NteWeeklyState>{};
-    for (final a in ref.read(settingsProvider).allAccounts) {
-      if (a.game != GameId.nte) continue;
-      final stored = Store.nteWeekly(a);
-      if (stored.weekStartMs == weekStart) {
-        out[a.key] = stored;
-        continue;
-      }
-      // Older versions anchored the week at Monday 05:00 device time rather
-      // than server time: an anchor less than a day off is this week, just
-      // re-anchored. Otherwise it's a new week -> wipe the checklist, keep
-      // the tycoon level.
-      final sameWeek = (stored.weekStartMs - weekStart).abs() <
-          const Duration(days: 1).inMilliseconds;
-      out[a.key] = rolled[a] = stored.copyWith(
-        done: sameWeek ? null : List.filled(kNteWeeklyTasks.length, false),
-        weekStartMs: weekStart,
-      );
-    }
-
-    if (rolled.isNotEmpty) {
-      Future.microtask(() async {
-        for (final e in rolled.entries) {
-          await Store.saveNteWeekly(e.key, e.value);
-        }
-        await AlertScheduler.rescheduleBurnWarning(
-            state, ref.read(settingsProvider));
-      });
-    }
-    return out;
-  }
-
-  /// Falls back to a blank state for *this* week, so edits made through it
-  /// aren't wiped as last week's on the next build.
+  /// [a]'s state for the current week.
   NteWeeklyState of(Account a) =>
-      state[a.key] ??
-      NteWeeklyState.initial().copyWith(weekStartMs: _currentWeekStart());
+      (state[a.key] ?? NteWeeklyState.initial()).forWeek(_currentWeekStart());
 
   Future<void> setTycoonLevel(Account a, int level) async {
     final st =
@@ -304,23 +315,23 @@ class NteWeeklyNotifier extends Notifier<Map<String, NteWeeklyState>> {
     await AlertScheduler.rescheduleBurnWarning(
         state, ref.read(settingsProvider));
   }
+
+  /// Plans the next burn warning once the previous one was delivered.
+  Future<void> rearmBurnWarning() => AlertScheduler.rescheduleBurnWarning(
+      state, ref.read(settingsProvider),
+      keepShown: true);
 }
 
 // ===================== Startup re-scheduling =====================
 
-/// Re-plans every alert from persisted state; call once on app launch so
-/// alarms survive reinstalls/reboots even before the boot receiver kicks in.
-Future<void> rescheduleAllAlerts(Ref ref) async {
-  final settings = ref.read(settingsProvider);
-  for (final st in ref.read(energyProvider).values) {
-    await AlertScheduler.rescheduleEnergy(st, settings);
-  }
-  await AlertScheduler.rescheduleBurnWarning(
-      ref.read(nteWeeklyProvider), settings);
-}
-
+/// Re-plans every alert from persisted state and refreshes the home widget;
+/// read once on app launch so alarms survive reinstalls/reboots even before
+/// the boot receiver kicks in.
 final startupProvider = FutureProvider<void>((ref) async {
-  await rescheduleAllAlerts(ref);
+  final energy = ref.read(energyProvider.notifier);
+  await energy.persistNewAnchors();
+  await energy.rescheduleAlerts();
+  await ref.read(nteWeeklyProvider.notifier).rearmBurnWarning();
   await WidgetService.push(ref.read(pityPlansProvider),
       ref.read(energyProvider), ref.read(settingsProvider));
 });

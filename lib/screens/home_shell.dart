@@ -3,9 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/store.dart';
 import '../providers/providers.dart';
+import '../services/engine_link.dart';
 import '../services/notification_service.dart';
-import '../services/overlay_service.dart';
 import 'energy_screen.dart';
 import 'pity_screen.dart';
 import 'settings_screen.dart';
@@ -36,16 +37,21 @@ class _HomeShellState extends ConsumerState<HomeShell>
     WidgetsBinding.instance.addObserver(this);
 
     // The overlay bubble pings us after writing task checks to Hive.
-    _overlaySub = OverlayService.events.listen((data) {
-      if (data == 'tasks_changed') {
+    _overlaySub = EngineLink.app.listen().listen((message) {
+      if (message == EngineLink.tasksChanged) {
         ref.read(tasksProvider.notifier).reload();
       }
     });
 
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await NotificationService.instance.requestPermissions();
+      // The exact-alarm request leaves the app for a system screen, so only
+      // the first launch makes it; Settings offers it again.
+      final askExact = !Store.exactAlarmsAsked;
+      if (askExact) await Store.setExactAlarmsAsked();
+      await NotificationService.instance
+          .requestPermissions(exactAlarms: askExact);
       // Re-plan all alarms + refresh the home widget from persisted state.
-      ref.read(startupProvider);
+      if (mounted) ref.read(startupProvider);
     });
   }
 
@@ -61,6 +67,7 @@ class _HomeShellState extends ConsumerState<HomeShell>
     if (state == AppLifecycleState.resumed) {
       // Pick up anything the overlay wrote while we were backgrounded.
       ref.read(tasksProvider.notifier).reload();
+      ref.read(nteWeeklyProvider.notifier).rearmBurnWarning();
     }
   }
 

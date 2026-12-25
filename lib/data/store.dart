@@ -1,14 +1,20 @@
 import 'package:hive_flutter/hive_flutter.dart';
 
+import '../core/games.dart';
+import '../core/serial_queue.dart';
 import 'models.dart';
 
 /// Thin Hive wrapper. Everything is stored as plain JSON maps so no code
 /// generation (TypeAdapters / build_runner) is required.
 ///
 /// NOTE on the overlay: the floating bubble runs in a second FlutterEngine in
-/// the same process and opens these boxes too. Writers always flush(), and the
-/// main app reloads on lifecycle resume + on overlay "tasks_changed" pings, so
-/// both sides stay consistent.
+/// the same process, with its own Hive instance on the same files. Hive is not
+/// built for that: every open box caches its contents *and its write position*,
+/// so writing through a box the other engine has written to since it was opened
+/// overwrites the other engine's data and corrupts the file. Hence:
+///  * the tasks box, which both engines write, is reopened before each write;
+///  * the overlay only opens the boxes it needs, and never writes settings;
+///  * each engine tells the other when to re-read (see EngineLink).
 class Store {
   Store._();
 
@@ -24,6 +30,14 @@ class Store {
   static late Box _nte;
   static late Box _settings;
 
+  /// What the shared boxes held when last read. Reads go through these, so
+  /// they keep working while a box is being reopened.
+  static Map<dynamic, dynamic> _tasksView = const {};
+  static Map<dynamic, dynamic> _settingsView = const {};
+
+  /// Keeps overlapping reopen/write sequences from closing each other's box.
+  static final _sharedBoxes = SerialQueue();
+
   static bool _ready = false;
 
   static Future<void> init() async {
@@ -31,13 +45,52 @@ class Store {
     await Hive.initFlutter();
     _energy = await Hive.openBox(_energyBox);
     _pity = await Hive.openBox(_pityBox);
-    _tasks = await Hive.openBox(_tasksBox);
     _nte = await Hive.openBox(_nteBox);
+    _tasks = await Hive.openBox(_tasksBox);
     _settings = await Hive.openBox(_settingsBox);
+    _tasksView = _tasks.toMap();
+    _settingsView = _settings.toMap();
     _ready = true;
   }
 
+  /// [init] for the overlay engine: only the boxes the bubble uses.
+  static Future<void> initOverlay() async {
+    if (_ready) return;
+    await Hive.initFlutter();
+    _tasks = await _openShared(_tasksBox);
+    _settings = await _openShared(_settingsBox);
+    _tasksView = _tasks.toMap();
+    _settingsView = _settings.toMap();
+    _ready = true;
+  }
+
+  /// Opens a box the other engine may be writing to right now. Hive's crash
+  /// recovery would truncate a half-written entry, so retry first and only
+  /// recover when the damage turns out to be permanent.
+  static Future<Box> _openShared(String name) async {
+    for (var attempt = 0; attempt < 5; attempt++) {
+      try {
+        return await Hive.openBox(name, crashRecovery: false);
+      } on HiveError {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+    }
+    return Hive.openBox(name);
+  }
+
+  static Future<Box> _reopen(Box box) async {
+    try {
+      await box.close();
+    } on Exception {
+      // The other engine already deleted the lock file both share. The box
+      // itself is closed by then.
+    }
+    return _openShared(box.name);
+  }
+
   // ---- Energy ----
+  static bool hasEnergy(String accountKey) => _energy.containsKey(accountKey);
+
   static EnergyState energy(Account a) {
     final raw = _energy.get(a.key);
     if (raw is Map) return EnergyState.fromJson(a, raw);
@@ -65,31 +118,37 @@ class Store {
   static String taskKey(Account a, int index) => '${a.key}:$index';
 
   static int? taskCheckedAtMs(Account a, int index) {
-    final v = _tasks.get(taskKey(a, index));
+    final v = _tasksView[taskKey(a, index)];
     return v is int ? v : null;
   }
 
-  static Future<void> setTaskChecked(Account a, int index, bool checked) async {
-    if (checked) {
-      await _tasks.put(taskKey(a, index), DateTime.now().millisecondsSinceEpoch);
-    } else {
-      await _tasks.delete(taskKey(a, index));
-    }
-    await _tasks.flush();
-  }
+  /// Checks a task off at [checkedAtMs], or unchecks it when that is null.
+  static Future<void> setTaskCheckedAt(
+          Account a, int index, int? checkedAtMs) =>
+      _writeTasks((box) => checkedAtMs == null
+          ? box.delete(taskKey(a, index))
+          : box.put(taskKey(a, index), checkedAtMs));
 
-  /// Re-reads task state from disk (used after the overlay wrote changes).
-  static Future<void> reloadTasks() async {
-    await _tasks.close();
-    _tasks = await Hive.openBox(_tasksBox);
-  }
+  static Future<void> _writeTasks(Future<void> Function(Box box) write) =>
+      _sharedBoxes.run(() async {
+        _tasks = await _reopen(_tasks);
+        await write(_tasks);
+        await _tasks.flush();
+        _tasksView = _tasks.toMap();
+      });
 
-  /// Re-reads settings from disk (used by the overlay engine to pick up
-  /// hidden-game changes written by the main app while the bubble is alive).
-  static Future<void> reloadSettings() async {
-    await _settings.close();
-    _settings = await Hive.openBox(_settingsBox);
-  }
+  /// Re-reads task state from disk after the other engine wrote it.
+  static Future<void> reloadTasks() => _sharedBoxes.run(() async {
+        _tasks = await _reopen(_tasks);
+        _tasksView = _tasks.toMap();
+      });
+
+  /// Re-reads settings from disk. Overlay engine only: the app is the only
+  /// one writing them, so its own copy is always current.
+  static Future<void> reloadSettings() => _sharedBoxes.run(() async {
+        _settings = await _reopen(_settings);
+        _settingsView = _settings.toMap();
+      });
 
   // ---- NTE weekly: key "weekly" (main account) / "weekly@<id>" ----
   static String _nteKey(Account a) =>
@@ -114,22 +173,34 @@ class Store {
     await _energy.flush();
     await _pity.delete(a.key);
     await _pity.flush();
-    await _tasks.deleteAll(
-        [for (final k in _tasks.keys) if ('$k'.startsWith('${a.key}:')) k]);
-    await _tasks.flush();
-    await _nte.delete(_nteKey(a));
-    await _nte.flush();
+    await _writeTasks((box) => box.deleteAll(
+        [for (final k in box.keys) if ('$k'.startsWith('${a.key}:')) k]));
+    if (a.game == GameId.nte) {
+      await _nte.delete(_nteKey(a));
+      await _nte.flush();
+    }
   }
 
   // ---- Settings ----
   static AppSettings settings() {
-    final raw = _settings.get('app');
+    final raw = _settingsView['app'];
     if (raw is Map) return AppSettings.fromJson(raw);
     return const AppSettings();
   }
 
-  static Future<void> saveSettings(AppSettings s) async {
-    await _settings.put('app', s.toJson());
+  static Future<void> saveSettings(AppSettings s) =>
+      _putSetting('app', s.toJson());
+
+  /// Whether the exact-alarm system screen was already opened on launch.
+  static bool get exactAlarmsAsked =>
+      _settingsView['exactAlarmsAsked'] == true;
+
+  static Future<void> setExactAlarmsAsked() =>
+      _putSetting('exactAlarmsAsked', true);
+
+  static Future<void> _putSetting(String key, Object value) async {
+    _settingsView = {..._settingsView, key: value};
+    await _settings.put(key, value);
     await _settings.flush();
   }
 }

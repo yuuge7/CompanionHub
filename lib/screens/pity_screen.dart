@@ -1,4 +1,7 @@
+import 'dart:math';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
@@ -152,9 +155,18 @@ class _PlanFormState extends ConsumerState<_PlanForm> {
 
   void _commit() {
     final current = _current;
-    final cfg = widget.plan.game.config;
+    // Hard pity itself always resets the counter. Show the value that is used
+    // instead of silently calculating with another one.
+    final maxPity = widget.plan.game.config.hardPity - 1;
+    final typed = int.tryParse(_pity.text) ?? 0;
+    if (typed > maxPity) {
+      _pity.value = TextEditingValue(
+        text: '$maxPity',
+        selection: TextSelection.collapsed(offset: '$maxPity'.length),
+      );
+    }
     ref.read(pityPlansProvider.notifier).update(current.copyWith(
-          pity: (int.tryParse(_pity.text) ?? 0).clamp(0, cfg.hardPity - 1),
+          pity: min(typed, maxPity),
           currency: int.tryParse(_currency.text) ?? 0,
           ownedPulls: int.tryParse(_ownedPulls.text) ?? 0,
           dailyIncome: int.tryParse(_daily.text) ?? 0,
@@ -167,6 +179,10 @@ class _PlanFormState extends ConsumerState<_PlanForm> {
         child: TextField(
           controller: c,
           keyboardType: TextInputType.number,
+          inputFormatters: [
+            FilteringTextInputFormatter.digitsOnly,
+            LengthLimitingTextInputFormatter(9),
+          ],
           onChanged: (_) => _commit(),
           decoration: InputDecoration(labelText: label, suffixText: suffix),
         ),
@@ -264,8 +280,7 @@ class _ForecastCard extends ConsumerWidget {
     final now = DateTime.now();
     final target = plan.targetDate;
 
-    final projected =
-        target == null ? plan.currency : plan.projectedCurrency(now, target);
+    final projected = plan.projectedCurrency(now);
     final pullsFromCurrency = projected ~/ cfg.pullCost;
     final totalPulls = plan.ownedPulls + pullsFromCurrency;
     final chance = chanceOfFeatured(cfg, plan.pity, plan.guaranteed, totalPulls);
@@ -291,12 +306,20 @@ class _ForecastCard extends ConsumerWidget {
                       ? 'Pick target date'
                       : DateFormat('d MMM yyyy').format(target)),
                   onPressed: () async {
+                    final today = DateUtils.dateOnly(DateTime.now());
+                    final last = DateUtils.addDaysToDate(today, 365);
+                    // A target that has passed is no longer selectable, and
+                    // the picker rejects an initial date it can't select.
+                    final selectable = target != null &&
+                        !target.isBefore(today) &&
+                        !target.isAfter(last);
                     final picked = await showDatePicker(
                       context: context,
-                      initialDate:
-                          target ?? now.add(const Duration(days: 21)),
-                      firstDate: now,
-                      lastDate: now.add(const Duration(days: 365)),
+                      initialDate: selectable
+                          ? target
+                          : DateUtils.addDaysToDate(today, 21),
+                      firstDate: today,
+                      lastDate: last,
                     );
                     if (picked != null) {
                       final cur =
@@ -311,7 +334,7 @@ class _ForecastCard extends ConsumerWidget {
             ),
             const SizedBox(height: 8),
             _row(theme, 'Days until target',
-                target == null ? '—' : '${target.difference(now).inDays}'),
+                target == null ? '—' : '${plan.daysToTarget(now)}'),
             _row(theme, 'Projected ${cfg.currencyName}', '$projected'),
             _row(theme, '÷ ${cfg.pullCost} per pull',
                 '$pullsFromCurrency pulls'),

@@ -1,25 +1,48 @@
+import 'dart:math';
+import 'dart:ui';
+
 import 'package:flutter_overlay_window/flutter_overlay_window.dart';
 
 /// Controls the floating daily-task bubble (Module C).
 class OverlayService {
   OverlayService._();
 
-  static Stream<dynamic>? _events;
-
-  /// Messages sent by the overlay engine (e.g. 'tasks_changed').
-  ///
-  /// The plugin's [FlutterOverlayWindow.overlayListener] is a static
-  /// single-subscription stream: listening to it twice in the same isolate
-  /// (any HomeShell remount) throws "Stream has already been listened to"
-  /// and kills the whole widget tree. Expose it once as a broadcast stream.
-  static Stream<dynamic> get events =>
-      _events ??= FlutterOverlayWindow.overlayListener.asBroadcastStream();
-
-  /// Logical sizes; converted to physical pixels with the device pixel ratio
-  /// because the Android WindowManager works in raw pixels.
+  /// Logical sizes. The expanded panel shrinks to fit phones in landscape: see
+  /// [panelSize].
   static const double collapsedDp = 68;
   static const double expandedWidthDp = 300;
   static const double expandedHeightDp = 420;
+
+  /// Free space kept above and below the panel, clear of the system bars.
+  static const double _marginDp = 32;
+
+  /// Size of the expanded panel on a [screen] of the given logical size.
+  ///
+  /// The overlay engine keeps reporting the screen as it was when the engine
+  /// started, whatever way it is turned now. So the panel fits the shorter side
+  /// both ways, which also keeps it on screen when turned while open.
+  static Size panelSize(Size screen) => Size(
+        min(expandedWidthDp, screen.shortestSide),
+        min(expandedHeightDp, screen.shortestSide - 2 * _marginDp),
+      );
+
+  /// Where to put the panel so all of it is on the [screen], as close as
+  /// possible to the bubble at [bubble]. Positions follow the window's
+  /// centerRight anchor: x counts from the right edge leftwards, y from the
+  /// vertical centre downwards.
+  static OverlayPosition panelPosition(
+      OverlayPosition bubble, Size panel, Size screen) {
+    // A side is only known to be the long one when the bubble sits where the
+    // short one would have ended already.
+    final short = screen.shortestSide;
+    final width =
+        bubble.x + collapsedDp / 2 > short ? screen.longestSide : short;
+    final height = bubble.y.abs() > short / 2 ? screen.longestSide : short;
+    final maxX = max(0.0, width - panel.width);
+    final maxY = max(0.0, (height - panel.height) / 2 - _marginDp);
+    return OverlayPosition(
+        bubble.x.clamp(0.0, maxX), bubble.y.clamp(-maxY, maxY));
+  }
 
   static Future<bool> isPermissionGranted() =>
       FlutterOverlayWindow.isPermissionGranted();

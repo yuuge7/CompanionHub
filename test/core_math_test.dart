@@ -223,17 +223,34 @@ void main() {
           lastDailyReset(r, now).toUtc().hour);
     });
 
-    test('burn warning slot is the upcoming Sunday evening', () {
-      final now = DateTime(2026, 7, 10, 12, 0);
-      expect(nextWeekdayTime(DateTime.sunday, 19, now),
+    test('evening before a reset', () {
+      // Monday morning reset -> Sunday evening.
+      expect(lastHourBefore(19, DateTime(2026, 7, 13, 7)),
           DateTime(2026, 7, 12, 19));
+      // The Americas see it on Sunday night already.
+      expect(lastHourBefore(19, DateTime(2026, 7, 12, 22)),
+          DateTime(2026, 7, 12, 19));
+      // Hawaii: 19:00 *is* the reset, so it has to be the evening before.
+      expect(lastHourBefore(19, DateTime(2026, 7, 12, 19)),
+          DateTime(2026, 7, 11, 19));
+      // Europe leaves summer time on Sunday 2026-10-25.
+      expect(lastHourBefore(19, DateTime(2026, 10, 26, 6)),
+          DateTime(2026, 10, 25, 19));
     });
 
-    test('burn warning keeps its local hour across a DST switch', () {
-      // Europe leaves summer time on Sunday 2026-10-25.
-      final now = DateTime(2026, 10, 19, 12, 0);
-      expect(nextWeekdayTime(DateTime.sunday, 19, now),
-          DateTime(2026, 10, 25, 19));
+    test('calendar days ignore the time of day', () {
+      expect(
+          calendarDaysBetween(
+              DateTime(2026, 7, 10, 23, 59), DateTime(2026, 7, 11)),
+          1);
+      expect(
+          calendarDaysBetween(DateTime(2026, 7, 10), DateTime(2026, 7, 10, 23)),
+          0);
+      // 23-hour day in Europe / the US.
+      expect(calendarDaysBetween(DateTime(2026, 3, 28), DateTime(2026, 3, 30)),
+          2);
+      expect(
+          calendarDaysBetween(DateTime(2026, 3, 7), DateTime(2026, 3, 9)), 2);
     });
   });
 }

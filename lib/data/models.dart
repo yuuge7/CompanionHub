@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../core/energy_math.dart';
 import '../core/games.dart';
+import '../core/reset_time.dart';
 
 /// Most accounts (main included) that can be tracked for a single game.
 const int kMaxAccountsPerGame = 10;
@@ -214,10 +215,15 @@ class PityPlan {
         targetDateMs: clearTargetDate ? null : (targetDateMs ?? this.targetDateMs),
       );
 
-  /// Currency projected at [target] (inclusive day count from [now]).
-  int projectedCurrency(DateTime now, DateTime target) {
-    if (!target.isAfter(now)) return currency;
-    final days = target.difference(now).inDays;
+  /// Whole days of income left until the target date, that day included.
+  /// 0 without a target, or once it is reached.
+  int daysToTarget(DateTime now) => targetDate == null
+      ? 0
+      : max(0, calendarDaysBetween(now, targetDate!));
+
+  /// Currency projected at the target date; what is owned now without one.
+  int projectedCurrency(DateTime now) {
+    final days = daysToTarget(now);
     final weeks = days ~/ 7;
     return currency + days * dailyIncome + weeks * weeklyIncome;
   }
@@ -264,6 +270,23 @@ class NteWeeklyState {
   final List<bool> done;
   final int weekStartMs;
 
+  /// This state as of the week starting at [startMs]: a new week wipes the
+  /// checklist and keeps the tycoon level.
+  NteWeeklyState forWeek(int startMs) {
+    if (weekStartMs == startMs) return this;
+    // Older versions anchored the week at Monday 05:00 device time rather than
+    // server time: an anchor less than a day off is the same week.
+    final sameWeek = (weekStartMs - startMs).abs() <
+        const Duration(days: 1).inMilliseconds;
+    return copyWith(
+      done: sameWeek ? null : _nothingDone,
+      weekStartMs: startMs,
+    );
+  }
+
+  static final List<bool> _nothingDone =
+      List.filled(kNteWeeklyTasks.length, false);
+
   bool get allDone => done.every((d) => d);
   int get remaining => done.where((d) => !d).length;
 
@@ -280,15 +303,22 @@ class NteWeeklyState {
         'weekStartMs': weekStartMs,
       };
 
-  static NteWeeklyState fromJson(Map<dynamic, dynamic> j) => NteWeeklyState(
-        tycoonLevel: (j['tycoonLevel'] as num?)?.toInt() ?? 1,
-        done: (j['done'] as List?)?.map((e) => e == true).toList() ??
-            List.filled(4, false),
-        weekStartMs: (j['weekStartMs'] as num?)?.toInt() ?? 0,
-      );
+  static NteWeeklyState fromJson(Map<dynamic, dynamic> j) {
+    final done = j['done'] as List? ?? const [];
+    return NteWeeklyState(
+      tycoonLevel: (j['tycoonLevel'] as num?)?.toInt() ?? 1,
+      // One flag per current task, even if the list was saved by a version
+      // with more or fewer of them.
+      done: [
+        for (var i = 0; i < kNteWeeklyTasks.length; i++)
+          i < done.length && done[i] == true,
+      ],
+      weekStartMs: (j['weekStartMs'] as num?)?.toInt() ?? 0,
+    );
+  }
 
   static NteWeeklyState initial() =>
-      NteWeeklyState(tycoonLevel: 1, done: List.filled(4, false), weekStartMs: 0);
+      NteWeeklyState(tycoonLevel: 1, done: _nothingDone, weekStartMs: 0);
 }
 
 /// Global app settings.
@@ -426,29 +456,42 @@ class AppSettings {
   }
 
   /// Settings with a new extra account for [g]. An empty [name] becomes
-  /// "Account N" (N = its position when added), so the label stays put when
-  /// other accounts are removed later.
+  /// "Account N" (N = its position when added, or the next number no other
+  /// account uses), so the label stays put when other accounts are removed
+  /// later.
   AppSettings withAccountAdded(GameId g, String name) {
     final existing = accountsOf(g);
     final highest = max(existing.map((a) => a.id).reduce(max),
         lastAccountIds[g] ?? Account.mainId);
     final id = highest + 1;
-    final label =
-        name.trim().isEmpty ? 'Account ${existing.length + 1}' : name.trim();
+    final label = name.trim().isEmpty
+        ? _defaultName(existing, existing.length + 1)
+        : name.trim();
     return copyWith(
       accounts: [...accounts, Account(g, id, label)],
       lastAccountIds: {...lastAccountIds, g: id},
     );
   }
 
+  /// "Account N" for the first N from [position] on that none of [others] has.
+  static String _defaultName(Iterable<Account> others, int position) {
+    final taken = {for (final a in others) a.label};
+    var n = position;
+    while (taken.contains('Account $n')) {
+      n++;
+    }
+    return 'Account $n';
+  }
+
   /// No-op when [a] was removed meanwhile (e.g. a stale dialog), so a rename
   /// can't resurrect it. Clearing an extra account's name falls back to
   /// "Account N" by position, like [withAccountAdded].
   AppSettings withAccountRenamed(Account a, String name) {
-    final index = accountsOf(a.game).indexOf(a);
+    final all = accountsOf(a.game);
+    final index = all.indexOf(a);
     if (index < 0) return this;
     final label = name.trim().isEmpty && !a.isMain
-        ? 'Account ${index + 1}'
+        ? _defaultName(all.where((x) => x != a), index + 1)
         : name.trim();
     return copyWith(accounts: [
       for (final x in accounts)
@@ -508,11 +551,20 @@ class AppSettings {
     return m >= sleepStartMinutes || m < sleepEndMinutes; // crosses midnight
   }
 
-  /// First summary slot (summaryHour:00) at/after [t].
-  DateTime nextSummaryTime(DateTime t) {
-    var s = DateTime(t.year, t.month, t.day, summaryHour);
-    if (!s.isAfter(t)) s = s.add(const Duration(days: 1));
-    return s;
+  /// End of the sleep window that [t] falls in.
+  DateTime wakeTimeAfter(DateTime t) {
+    DateTime endOn(int day) => DateTime(
+        t.year, t.month, day, sleepEndMinutes ~/ 60, sleepEndMinutes % 60);
+    final today = endOn(t.day);
+    return today.isAfter(t) ? today : endOn(t.day + 1);
+  }
+
+  /// When to deliver the summary of something that happened at [t], inside the
+  /// sleep window: summaryHour:00 on the day it ends, but not before it ends.
+  DateTime summaryTimeAfter(DateTime t) {
+    final wake = wakeTimeAfter(t);
+    final summary = DateTime(wake.year, wake.month, wake.day, summaryHour);
+    return summary.isBefore(wake) ? wake : summary;
   }
 
   AppSettings copyWith({

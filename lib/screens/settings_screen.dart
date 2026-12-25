@@ -140,6 +140,12 @@ class SettingsScreen extends ConsumerWidget {
                 onTap: () async {
                   final ok = await NotificationService.instance
                       .requestPermissions();
+                  // Alarms planned before exact ones were allowed are inexact.
+                  if (ok && context.mounted) {
+                    ref
+                      ..invalidate(startupProvider)
+                      ..read(startupProvider);
+                  }
                   if (context.mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
                         content: Text(ok

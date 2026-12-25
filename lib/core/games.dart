@@ -299,8 +299,8 @@ final Map<GameId, GameConfig> kGames = {
 /// NTE weekly limits reset Monday at the daily reset time (05:00 server).
 const int kNteWeeklyResetWeekday = DateTime.monday;
 
-/// Burn-warning fires Sunday evening at this local hour if weeklies are
-/// unfinished.
+/// Burn-warning fires at this local hour on the last evening before the weekly
+/// reset (Sunday in most time zones) if weeklies are unfinished.
 const int kNteBurnWarningHour = 19;
 
 /// Anomaly Pilgrimage is capped at three claims (60 Character Pixels each)

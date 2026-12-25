@@ -117,8 +117,10 @@ redistribute so there is never empty space.
   + [`timezone`](https://pub.dev/packages/timezone) and are re-planned on launch,
   on state change and after reboot.
 - **The overlay bubble** runs in a *second* `FlutterEngine` (entry point
-  `overlayMain`) that shares the same Hive boxes and pings the main engine when
-  it writes changes.
+  `overlayMain`) that shares the same Hive boxes. The engines tell each other
+  about changes over a named port (`services/engine_link.dart`), and reopen the
+  shared tasks box before writing to it: Hive caches write positions, so
+  writing through a stale box would corrupt the file.
 - **The widget** is driven by [`home_widget`](https://pub.dev/packages/home_widget):
   the app writes an energy *anchor* (value + timestamp) plus regen rates into
   shared preferences, and `PullWidgetProvider.kt` projects it forward on each
@@ -132,10 +134,10 @@ redistribute so there is never empty space.
 lib/
   main.dart                 app entry + overlayMain (bubble engine)
   core/                     games.dart (all game constants), energy_math,
-                            pity_math, reset_time, theme
+                            pity_math, reset_time, serial_queue, theme
   data/                     models + Hive store
   services/                 notification_service, alert_scheduler,
-                            widget_service, overlay_service
+                            widget_service, overlay_service, engine_link
   providers/                Riverpod notifiers
   screens/                  home_shell, energy, nte_weekly, pity, tasks,
                             settings, accounts (+ account_tag)
